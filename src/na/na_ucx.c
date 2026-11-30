@@ -148,7 +148,9 @@ struct na_ucx_addr {
     bool worker_addr_alloc;        /* Worker addr was allocated by us */
     bool worker_addr_cached;       /* Addr is referenced by worker_map */
     ucp_ep_h ucp_ep;               /* Currently only one EP per address */
+    ucp_ep_h close_ep;             /* EP retained in ep_map while closing */
     void *close_request;           /* Close request */
+    bool close_conn_ref; /* Connection ref held until close completes */
     hg_atomic_int32_t ep_refcount; /* Endpoint users, -1 during replacement */
     hg_atomic_int32_t refcount;    /* Reference counter */
     hg_atomic_int32_t status;      /* Connection state */
@@ -250,6 +252,7 @@ struct na_ucx_addr_list {
 struct na_ucx_conn_request_list {
     LIST_HEAD(, na_ucx_conn_request) list;
     hg_thread_spin_t lock;
+    bool progressing;
 };
 
 /* Unexpected msg info */
@@ -2291,10 +2294,9 @@ na_ucp_am_recv_cb(void *arg, const void *header, size_t header_length,
     if (likely(na_ucx_op_id)) {
         /* Fill info */
         na_ucx_op_id->completion_data.callback_info.info.recv_unexpected =
-            (struct na_cb_info_recv_unexpected) {.tag = (na_tag_t) tag,
+            (struct na_cb_info_recv_unexpected){.tag = (na_tag_t) tag,
                 .actual_buf_size = (size_t) length,
                 .source = (na_addr_t *) source_addr};
-        na_ucx_addr_ref_incr(source_addr);
 
         /* Copy buffer */
         memcpy(na_ucx_op_id->info.msg.buf.ptr, data, length);
@@ -2323,7 +2325,6 @@ na_ucp_am_recv_cb(void *arg, const void *header, size_t header_length,
         na_ucx_unexpected_info->length = length;
         na_ucx_unexpected_info->tag = tag;
         na_ucx_unexpected_info->na_ucx_addr = source_addr;
-        na_ucx_addr_ref_incr(source_addr);
 
         /* Otherwise push the unexpected message into our unexpected queue so
          * that we can treat it later when a recv_unexpected is posted */
@@ -2338,6 +2339,8 @@ na_ucp_am_recv_cb(void *arg, const void *header, size_t header_length,
     }
 
 error:
+    if (source_addr != NULL)
+        na_ucx_addr_ref_decr(source_addr);
     return ret;
 }
 
@@ -2702,6 +2705,7 @@ na_ucx_class_alloc(void)
     NA_CHECK_SUBSYS_ERROR_NORET(
         cls, rc != HG_UTIL_SUCCESS, error, "hg_thread_spin_init() failed");
     LIST_INIT(&na_ucx_class->conn_request_list.list);
+    na_ucx_class->conn_request_list.progressing = false;
 
     /* Create address map */
     na_ucx_class->addr_map.key_map =
@@ -3143,8 +3147,6 @@ na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
 
     (void) hg_hash_table_remove(
         na_ucx_map->key_map, (hg_hash_table_key_t) &na_ucx_addr->addr_key);
-    (void) hg_hash_table_remove(
-        na_ucx_map->ep_map, (hg_hash_table_key_t) na_ucx_addr->ucp_ep);
 
     /* Error callback is not called after a forced close, so drop the
      * connection reference here unless the error callback already did */
@@ -3154,6 +3156,8 @@ na_ucx_addr_map_evict(struct na_ucx_map *na_ucx_map, ucs_sock_addr_t *addr_key)
 
     /* Senders now see a NULL EP */
     ucp_ep = na_ucx_addr->ucp_ep;
+    na_ucx_addr->close_ep = ucp_ep;
+    na_ucx_addr->close_conn_ref = conn_ref;
     na_ucx_addr->ucp_ep = NULL;
     if (ep_locked)
         hg_atomic_set32(&na_ucx_addr->ep_refcount, 0);
@@ -3167,19 +3171,31 @@ unlock:
 
     /* Close without holding the map lock, UCP takes the worker lock */
     na_ucp_ep_close(ucp_ep, true, &request);
-    if (request != NULL)
-        ucp_request_free(request);
+    if (request != NULL) {
+        na_ucx_addr->close_request = request;
+        hg_thread_spin_lock(&na_ucx_addr->na_ucx_class->addr_close_list.lock);
+        LIST_INSERT_HEAD(&na_ucx_addr->na_ucx_class->addr_close_list.list,
+            na_ucx_addr, close_list_entry);
+        hg_thread_spin_unlock(&na_ucx_addr->na_ucx_class->addr_close_list.lock);
+    } else {
+        hg_thread_rwlock_wrlock(&na_ucx_map->lock);
+        if ((struct na_ucx_addr *) hg_hash_table_lookup(na_ucx_map->ep_map,
+                (hg_hash_table_key_t) ucp_ep) == na_ucx_addr)
+            (void) hg_hash_table_remove(
+                na_ucx_map->ep_map, (hg_hash_table_key_t) ucp_ep);
+        hg_thread_rwlock_release_wrlock(&na_ucx_map->lock);
+
+        na_ucx_addr->close_ep = NULL;
+        if (conn_ref)
+            na_ucx_addr_ref_decr(na_ucx_addr);
+        na_ucx_addr_ref_decr(na_ucx_addr);
+    }
 
     (void) getnameinfo(addr_key->addr, addr_key->addrlen, host_string,
         sizeof(host_string), serv_string, sizeof(serv_string),
         NI_NUMERICHOST | NI_NUMERICSERV);
     NA_LOG_SUBSYS_WARNING(addr, "Replacing stale entry for address (%s:%s)",
         host_string, serv_string);
-
-    /* Last reference calls map_remove(), must not hold the lock */
-    if (conn_ref)
-        na_ucx_addr_ref_decr(na_ucx_addr);
-    na_ucx_addr_ref_decr(na_ucx_addr);
 
     return true;
 }
@@ -3340,6 +3356,16 @@ na_ucx_addr_ep_lookup(struct na_ucx_map *na_ucx_map, ucp_ep_h ep)
     /* Lookup key */
     hg_thread_rwlock_rdlock(&na_ucx_map->lock);
     value = hg_hash_table_lookup(na_ucx_map->ep_map, (hg_hash_table_key_t) ep);
+    if (value != HG_HASH_TABLE_NULL) {
+        struct na_ucx_addr *na_ucx_addr = (struct na_ucx_addr *) value;
+        int32_t refcount = hg_atomic_get32(&na_ucx_addr->refcount);
+
+        while (refcount > 0 && refcount < INT32_MAX &&
+               !hg_atomic_cas32(&na_ucx_addr->refcount, refcount, refcount + 1))
+            refcount = hg_atomic_get32(&na_ucx_addr->refcount);
+        if (refcount <= 0 || refcount == INT32_MAX)
+            value = HG_HASH_TABLE_NULL;
+    }
     hg_thread_rwlock_release_rdlock(&na_ucx_map->lock);
 
     return (value == HG_HASH_TABLE_NULL) ? NULL : (struct na_ucx_addr *) value;
@@ -3486,12 +3512,32 @@ na_ucx_addr_close_list_progress(struct na_ucx_class *na_ucx_class)
     hg_thread_spin_unlock(&na_ucx_class->addr_close_list.lock);
 
     while ((na_ucx_addr = LIST_FIRST(&list)) != NULL) {
+        bool evicted = na_ucx_addr->close_ep != NULL;
+
         NA_LOG_SUBSYS_DEBUG(
             addr, "EP close for addr %p completed", (void *) na_ucx_addr);
         LIST_REMOVE(na_ucx_addr, close_list_entry);
         ucp_request_free(na_ucx_addr->close_request);
         na_ucx_addr->close_request = NULL;
-        na_ucx_addr_free_cb(na_ucx_addr);
+        if (evicted) {
+            struct na_ucx_map *na_ucx_map = &na_ucx_class->addr_map;
+            ucp_ep_h close_ep = na_ucx_addr->close_ep;
+            bool close_conn_ref = na_ucx_addr->close_conn_ref;
+
+            hg_thread_rwlock_wrlock(&na_ucx_map->lock);
+            if ((struct na_ucx_addr *) hg_hash_table_lookup(na_ucx_map->ep_map,
+                    (hg_hash_table_key_t) close_ep) == na_ucx_addr)
+                (void) hg_hash_table_remove(
+                    na_ucx_map->ep_map, (hg_hash_table_key_t) close_ep);
+            hg_thread_rwlock_release_wrlock(&na_ucx_map->lock);
+
+            na_ucx_addr->close_ep = NULL;
+            na_ucx_addr->close_conn_ref = false;
+            if (close_conn_ref)
+                na_ucx_addr_ref_decr(na_ucx_addr);
+            na_ucx_addr_ref_decr(na_ucx_addr);
+        } else
+            na_ucx_addr_free_cb(na_ucx_addr);
         count++;
     }
 
@@ -3502,41 +3548,45 @@ na_ucx_addr_close_list_progress(struct na_ucx_class *na_ucx_class)
 static unsigned int
 na_ucx_conn_request_list_progress(struct na_ucx_class *na_ucx_class)
 {
-    LIST_HEAD(, na_ucx_conn_request) list = LIST_HEAD_INITIALIZER(list);
     struct na_ucx_conn_request *conn_request;
     unsigned int count = 0;
 
-    /* Take the requests out of the list. Accepting or rejecting them calls
-     * into UCP and must not be done while holding the list lock */
     hg_thread_spin_lock(&na_ucx_class->conn_request_list.lock);
-    while ((conn_request = LIST_FIRST(&na_ucx_class->conn_request_list.list)) !=
-           NULL) {
-        LIST_REMOVE(conn_request, entry);
-        LIST_INSERT_HEAD(&list, conn_request, entry);
+    if (na_ucx_class->conn_request_list.progressing) {
+        hg_thread_spin_unlock(&na_ucx_class->conn_request_list.lock);
+        return 0;
     }
+    na_ucx_class->conn_request_list.progressing = true;
+    conn_request = LIST_FIRST(&na_ucx_class->conn_request_list.list);
     hg_thread_spin_unlock(&na_ucx_class->conn_request_list.lock);
 
-    if (LIST_EMPTY(&list))
-        return 0;
-
-    conn_request = LIST_FIRST(&list);
     while (conn_request != NULL) {
-        struct na_ucx_conn_request *next = LIST_NEXT(conn_request, entry);
+        struct na_ucx_conn_request *next;
+        bool remove_request = false;
         ucp_conn_request_attr_t conn_request_attrs = {
             .field_mask = UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR};
         ucs_sock_addr_t addr_key;
         ucs_status_t status;
 
+        hg_thread_spin_lock(&na_ucx_class->conn_request_list.lock);
+        next = LIST_NEXT(conn_request, entry);
+        hg_thread_spin_unlock(&na_ucx_class->conn_request_list.lock);
+
         /* Get address of incoming connection */
         status =
             ucp_conn_request_query(conn_request->request, &conn_request_attrs);
-        NA_CHECK_SUBSYS_ERROR_NORET(addr, status != UCS_OK, unlock,
-            "ucp_conn_request_query() failed (%s)", ucs_status_string(status));
-
-        NA_CHECK_SUBSYS_ERROR_NORET(addr,
-            (conn_request_attrs.field_mask &
-                UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR) == 0,
-            unlock, "conn attributes contain no client addr");
+        if (status != UCS_OK) {
+            NA_LOG_SUBSYS_ERROR(addr, "ucp_conn_request_query() failed (%s)",
+                ucs_status_string(status));
+            conn_request = next;
+            continue;
+        }
+        if ((conn_request_attrs.field_mask &
+                UCP_CONN_REQUEST_ATTR_FIELD_CLIENT_ADDR) == 0) {
+            NA_LOG_SUBSYS_ERROR(addr, "conn attributes contain no client addr");
+            conn_request = next;
+            continue;
+        }
 
         addr_key = (ucs_sock_addr_t) {
             .addr =
@@ -3553,9 +3603,7 @@ na_ucx_conn_request_list_progress(struct na_ucx_class *na_ucx_class)
             (void) na_ucx_addr_map_insert(na_ucx_class, &na_ucx_class->addr_map,
                 &addr_key, conn_request->request,
                 NULL /* addr remains in table */);
-            LIST_REMOVE(conn_request, entry);
-            free(conn_request);
-            count++;
+            remove_request = true;
         } else {
             hg_time_t now;
 
@@ -3570,24 +3618,26 @@ na_ucx_conn_request_list_progress(struct na_ucx_class *na_ucx_class)
                 NA_LOG_SUBSYS_WARNING(addr,
                     "Connection request timed out for address (%s:%s)",
                     host_string, serv_string);
-                LIST_REMOVE(conn_request, entry);
                 (void) na_ucp_conn_reject(
                     na_ucx_class->ucp_listener, conn_request->request);
-                free(conn_request);
-                count++;
+                remove_request = true;
             }
+        }
+
+        hg_thread_spin_lock(&na_ucx_class->conn_request_list.lock);
+        if (remove_request)
+            LIST_REMOVE(conn_request, entry);
+        hg_thread_spin_unlock(&na_ucx_class->conn_request_list.lock);
+
+        if (remove_request) {
+            free(conn_request);
+            count++;
         }
         conn_request = next;
     }
 
-unlock:
-    /* Put back the requests that are still pending */
     hg_thread_spin_lock(&na_ucx_class->conn_request_list.lock);
-    while ((conn_request = LIST_FIRST(&list)) != NULL) {
-        LIST_REMOVE(conn_request, entry);
-        LIST_INSERT_HEAD(
-            &na_ucx_class->conn_request_list.list, conn_request, entry);
-    }
+    na_ucx_class->conn_request_list.progressing = false;
     hg_thread_spin_unlock(&na_ucx_class->conn_request_list.lock);
 
     return count;
@@ -3598,6 +3648,9 @@ static void
 na_ucx_addr_reset(struct na_ucx_addr *na_ucx_addr, ucs_sock_addr_t *addr_key)
 {
     na_ucx_addr->ucp_ep = NULL;
+    na_ucx_addr->close_ep = NULL;
+    na_ucx_addr->close_conn_ref = false;
+    na_ucx_addr->close_request = NULL;
     hg_atomic_init32(&na_ucx_addr->ep_refcount, 0);
     hg_atomic_init32(&na_ucx_addr->refcount, 1);
     hg_atomic_init32(&na_ucx_addr->status, NA_UCX_ADDR_CONN_REF);
